@@ -1,6 +1,6 @@
 {
   "schema": "km.phase1-runtime-status.v1",
-  "collected_at": "2026-12-14T17:35:06.323362+00:00",
+  "collected_at": "2026-12-15T14:02:57.460687+00:00",
   "manifest": "docs/phase1-status-manifest.json",
   "collector_mode": "broker",
   "source_root": "broker-managed",
@@ -20,7 +20,7 @@
   },
   "services": {
     "kb-web": {
-      "image_id": "sha256:18c3105988ff08569fa1e0feff90fe6dfd6feff345c2949bfc78eed225912252",
+      "image_id": "sha256:3200f3423d7522cde1ee5b0368aaba40df435347707b58b75d1bd97fcf297905",
       "status": "running"
     },
     "kb-celery-search": {
