@@ -1206,7 +1206,9 @@ app.add_middleware(
     allow_headers=["*"],
 )
 from .anonymous_identity import install_anonymous_identity
-install_anonymous_identity(app)
+from .instance_auth_routes import install_independent_login
+if not install_independent_login(app):
+    install_anonymous_identity(app)
 
 
 # ===== API Endpoints =====
@@ -1345,10 +1347,12 @@ async def websocket_chat_proxy(websocket: WebSocket):
             "top_k": top_k,
             "sources_only": True,
         }
+        # The local API applies the same login as the browser's request.
+        session_headers = {"Cookie": websocket.headers["cookie"]} if websocket.headers.get("cookie") else {}
         request = urllib.request.Request(
             "http://127.0.0.1:8000/search",
             data=json.dumps(payload).encode("utf-8"),
-            headers={"Content-Type": "application/json"},
+            headers={"Content-Type": "application/json", **session_headers},
         )
         with urllib.request.urlopen(request, timeout=30) as response:
             search_data = json.loads(response.read().decode("utf-8"))
@@ -1359,7 +1363,7 @@ async def websocket_chat_proxy(websocket: WebSocket):
 
         deadline = time.time() + 120
         while time.time() < deadline:
-            with urllib.request.urlopen(f"http://127.0.0.1:8000/tasks/{task_id}", timeout=30) as response:
+            with urllib.request.urlopen(urllib.request.Request(f"http://127.0.0.1:8000/tasks/{task_id}", headers=session_headers), timeout=30) as response:
                 result = json.loads(response.read().decode("utf-8"))
             if result.get("status") in {"completed", "failed", "error"}:
                 return result

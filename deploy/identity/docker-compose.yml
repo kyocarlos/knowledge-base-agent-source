@@ -1,0 +1,52 @@
+# 獨立登入服務與它自己的資料庫。不使用、也不連線任何既有的 KM、CSIT 或 Shared Identity 容器與資料庫。
+name: ${KM_IDENTITY_PROJECT:-km-identity}
+services:
+  identity_db:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: km_identity
+      POSTGRES_USER: km_identity_app
+      POSTGRES_PASSWORD: ${KM_IDENTITY_DB_PASSWORD:?required}
+    volumes: [identity_db_data:/var/lib/postgresql/data]
+    networks: [internal]
+    healthcheck:
+      test: [CMD-SHELL, 'pg_isready -U "$${POSTGRES_USER}" -d "$${POSTGRES_DB}"']
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  identity:
+    build: {context: ../.., dockerfile: deploy/identity/Dockerfile}
+    restart: unless-stopped
+    environment:
+      KM_IDENTITY_ISSUER: ${KM_IDENTITY_ISSUER:?required}
+      KM_IDENTITY_DB_URL: postgresql://km_identity_app:${KM_IDENTITY_DB_PASSWORD}@identity_db:5432/km_identity
+      KM_IDENTITY_SIGNING_KEY_FILE: /keys/signing.pem
+      KM_IDENTITY_SESSION_KEY: ${KM_IDENTITY_SESSION_KEY:?required}
+      KM_IDENTITY_CLIENT_ID: ${KM_IDENTITY_CLIENT_ID:?required}
+      KM_IDENTITY_CLIENT_SECRET: ${KM_IDENTITY_CLIENT_SECRET:?required}
+      KM_IDENTITY_CLIENT_REDIRECT_URIS: ${KM_IDENTITY_CLIENT_REDIRECT_URIS:?required}
+      KM_IDENTITY_CLIENT_POST_LOGOUT_URIS: ${KM_IDENTITY_CLIENT_POST_LOGOUT_URIS:-}
+      KM_IDENTITY_DEPARTMENTS_JSON: ${KM_IDENTITY_DEPARTMENTS_JSON:?required}
+      KM_IDENTITY_DISPLAY_NAME: ${KM_IDENTITY_DISPLAY_NAME:-知識群島}
+      KM_IDENTITY_EMAIL_DOMAIN: ${KM_IDENTITY_EMAIL_DOMAIN:-}
+    volumes: [identity_keys:/keys]
+    # 只綁本機；要給其他電腦使用時，必須放在 HTTPS 反向代理後面。
+    ports: ["127.0.0.1:${KM_IDENTITY_PORT:-4680}:8000"]
+    networks: [internal, public]
+    depends_on:
+      identity_db: {condition: service_healthy}
+    healthcheck:
+      test: [CMD, python, -c, "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=3)"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+volumes:
+  identity_db_data: {}
+  identity_keys: {}
+
+networks:
+  internal: {internal: true}
+  public: {}
