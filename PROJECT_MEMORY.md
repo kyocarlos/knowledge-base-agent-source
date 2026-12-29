@@ -214,3 +214,11 @@ Source commit：`556643b6f04083b3fd2cd1eded295fa26a0cc429`，分支 `feature/equ
 - 預設只准「CSIT 內部」進入，因為這版 KM 沒有逐份文件權限。
 - 已驗證：自動測試 20 項，以及在 PostgreSQL 上以 Chrome 走完建帳號、換密碼、開通、登入、撤權、登出、停用。未驗證：容器映像建置、本機 3030 的 Nginx 與實際部署。
 - 接上本機 3030 前要先盤點以固定金鑰呼叫 KM API 的程式，並取得使用者同意。設定見 `deploy/identity/README.md`。
+
+## 2026-12-29：獨立登入已接到使用者電腦的 localhost:3030
+
+使用者選擇直接接到 3030。只限該電腦使用，未改動 KM DEV、正式 KM、CSIT 或 Shared Identity，PR #74 尚未合併。
+- 做法：以原有映像加入 PR 的檔案並另取標籤，設定放在電腦 WSL 的 `~/km-identity-deploy/`（啟動時需要，不可刪除）；備份在 `~/km-backups/pre-identity-20261229/`，兩處都含機密，不進 Git。
+- 切換時發現並修正：`app/core/config.py` 的舊 OIDC 設定共用 `KM_OIDC_ENABLED` 且只接受 HTTPS，使 web 無法啟動，現在獨立登入模式會停用舊流程；Nginx 只在啟動時解析容器位址，web 重建後可能送錯資料區，需動態解析（見 `deploy/identity/README.md`）。
+- 已在 3030 驗證：未登入全部擋下、換密碼、進入群島、WiFi 資料、登出、停用與撤銷立即失效、重跑啟動腳本。未驗證：真正重新開機、閒置超過 15 分鐘、AI 問答的實際回答、還原指令。
+- 之後改 KM 後端程式，需要重建 web 與 control 映像才會在 3030 生效。

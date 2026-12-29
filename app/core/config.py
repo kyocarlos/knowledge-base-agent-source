@@ -49,7 +49,9 @@ class OIDCSettings:
 
     @classmethod
     def from_env(cls) -> "OIDCSettings":
-        enabled = _read_bool("KM_OIDC_ENABLED")
+        # The independent login shares the KM_OIDC_* names but has its own flow; this older one must stay off then.
+        independent = os.getenv("KM_IDENTITY_MODE", "").strip().lower() == "independent"
+        enabled = _read_bool("KM_OIDC_ENABLED") and not independent
         if not enabled:
             return cls(enabled=False)
         issuer = _https_url("KM_OIDC_ISSUER", os.getenv("KM_OIDC_ISSUER", "").strip())

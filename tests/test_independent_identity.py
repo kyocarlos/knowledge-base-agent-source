@@ -304,3 +304,15 @@ def test_the_login_is_off_unless_it_is_switched_on(env, monkeypatch):
     monkeypatch.delenv("KM_IDENTITY_MODE")
     app = FastAPI()
     assert install_independent_login(app) is False and not app.user_middleware
+
+
+def test_older_oidc_shell_stays_off_in_independent_mode(monkeypatch):
+    from app.core.config import OIDCSettings as ShellOIDCSettings
+
+    monkeypatch.setenv("KM_OIDC_ENABLED", "true")
+    monkeypatch.setenv("KM_OIDC_ISSUER", "http://localhost:4680")
+    monkeypatch.delenv("KM_IDENTITY_MODE", raising=False)
+    with pytest.raises(ValueError, match="HTTPS"):
+        ShellOIDCSettings.from_env()
+    monkeypatch.setenv("KM_IDENTITY_MODE", "independent")
+    assert ShellOIDCSettings.from_env().enabled is False
