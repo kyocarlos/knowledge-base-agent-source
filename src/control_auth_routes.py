@@ -16,6 +16,7 @@ from pydantic import BaseModel, Field, ConfigDict, SecretStr
 
 from km_credentials.crypto import CredentialCryptoError, SourceSecret, load_public_key_from_environment, seal
 
+from . import independent_identity
 from .instance_isolation import VALID_INSTANCE_IDS
 from .km_control import (
     SOURCE_CREDENTIAL_SOURCES,
@@ -98,7 +99,8 @@ def _identity(request: Request) -> dict:
         user = ControlRegistry.from_environment().get_user(str(claims["sub"]))
         if not user or user.status != "active" or user.session_epoch != int(claims.get("epoch", 0)):
             raise ControlAuthenticationError("session revoked")
-        return {**claims, "admin": user.is_admin}
+        profile = ControlRegistry.from_environment().confirm_independent_identity(user.user_id) if independent_identity.enabled() else {}
+        return {**claims, "admin": user.is_admin, "profile": profile}
     except (ControlError, ControlAuthenticationError, ValueError, TypeError) as exc:
         raise HTTPException(status_code=401, detail="KM Control login required") from exc
 
@@ -108,6 +110,12 @@ def _admin(request: Request) -> dict:
     if not claims.get("admin"):
         raise HTTPException(status_code=403, detail="KM Control admin role required")
     return claims
+
+
+def _local_accounts_only() -> None:
+    """Accounts, passwords and grants are managed in km_identity once the independent login is on."""
+    if independent_identity.enabled():
+        raise HTTPException(status_code=410, detail="KM_IDENTITY_ACCOUNT_MANAGEMENT_ONLY")
 
 
 def _oidc_settings() -> OIDCSettings:
@@ -138,6 +146,7 @@ def _binding_identity(request: Request) -> dict:
 
 @router.post("/register", status_code=201)
 async def register(payload: Credentials):
+    _local_accounts_only()
     try:
         user = ControlRegistry.from_environment().register(payload.username, payload.password)
     except ControlError as exc:
@@ -147,6 +156,7 @@ async def register(payload: Credentials):
 
 @router.post("/login")
 async def login(payload: Credentials, response: Response):
+    _local_accounts_only()
     try:
         user = ControlRegistry.from_environment().authenticate(payload.username, payload.password)
         response.set_cookie(CONTROL_COOKIE, issue_control_session(user), httponly=True, secure=True, samesite="strict", max_age=8 * 60 * 60, path=_control_cookie_path())
@@ -161,6 +171,19 @@ async def login(payload: Credentials, response: Response):
 async def logout(response: Response):
     _clear_km_cookies(response)
     return {"status": "logged_out"}
+
+
+def _independent_session(registry: ControlRegistry, settings: OIDCSettings, claims: dict, trace: str) -> Response:
+    """Sign in with a km_identity account: no binding step, but the eligibility is asked again before the session starts."""
+    access = independent_identity.fetch_access(str(claims["sub"]))
+    if access is None or (access.security_version, access.km_authorization_version) != (claims.get("security_version"), claims.get("km_authorization_version")):
+        raise ControlAuthorizationError("KM access is not active")
+    user = registry.project_independent_identity(settings.issuer, access, settings.profile(claims), independent_identity.instance_ids())
+    logger.info("oidc_e2e trace=%s step=km_session result=ISSUED authorization_source=KM_IDENTITY", trace)
+    response = RedirectResponse(url="/login.html", status_code=303, headers={"Referrer-Policy": "no-referrer", "Cache-Control": "no-store"})
+    _clear_km_cookies(response)
+    response.set_cookie(CONTROL_COOKIE, issue_control_session(user), httponly=True, secure=True, samesite="strict", max_age=8 * 60 * 60, path=_control_cookie_path())
+    return response
 
 
 @oidc_router.get("/oidc/login", include_in_schema=False)
@@ -179,6 +202,10 @@ async def oidc_availability():
         _oidc_settings()
     except HTTPException:
         return {"enabled": False}
+    if independent_identity.enabled():
+        issuer = os.getenv("KM_OIDC_ISSUER", "").strip().rstrip("/")
+        return {"enabled": True, "mode": independent_identity.MODE, "display_name": os.getenv("KM_IDENTITY_DISPLAY_NAME", "").strip() or "知識群島",
+                "accounts_url": issuer + "/admin/accounts"}
     return {"enabled": True}
 
 
@@ -211,10 +238,13 @@ async def oidc_callback(request: Request, code: str | None = None, state: str | 
         stage = "id_token_validation"
         claims = settings.validate_id_token(tokens["id_token"], nonce)
         logger.info("oidc_e2e trace=%s step=id_token_validation result=PASS signature=PASS issuer=PASS audience=PASS nonce=PASS expiry=PASS jwks=PASS", trace)
+        if independent_identity.enabled():
+            stage = "independent_access"
+            return _independent_session(registry, settings, claims, trace)
         stage = "identity_mapping"
         identity = registry.upsert_external_identity(settings.issuer, str(claims["sub"]), settings.profile(claims))
         logger.info("oidc_e2e trace=%s step=identity_mapping result=PASS key=iss_sub binding_status=%s binding_reference=%s", trace, identity["binding_status"], identity["identity_id"])
-    except (OIDCError, ControlError, ControlAuthenticationError):
+    except (OIDCError, ControlError, ControlAuthenticationError, independent_identity.IdentityUnavailable):
         logger.warning("oidc_e2e trace=%s step=%s result=FAIL", trace, stage)
         raise HTTPException(status_code=401, detail="OIDC authentication failed") from None
     if identity["binding_status"] == "bound" and identity["user_id"]:
@@ -292,6 +322,7 @@ async def list_oidc_bindings(request: Request, response: Response, only_pending:
 
 @router.post("/admin/oidc-bindings/{identity_id}/approve")
 async def approve_oidc_binding(identity_id: str, payload: BindingApproval, request: Request):
+    _local_accounts_only()
     admin = _admin(request)
     try:
         user = ControlRegistry.from_environment().approve_external_identity(str(admin["sub"]), identity_id, payload.target_km_account_id)
@@ -304,6 +335,7 @@ async def approve_oidc_binding(identity_id: str, payload: BindingApproval, reque
 
 @router.post("/admin/oidc-bindings/{identity_id}/reject")
 async def reject_oidc_binding(identity_id: str, payload: BindingRejection, request: Request):
+    _local_accounts_only()
     admin = _admin(request)
     try:
         ControlRegistry.from_environment().reject_external_identity(str(admin["sub"]), identity_id, payload.reason)
@@ -317,7 +349,10 @@ async def reject_oidc_binding(identity_id: str, payload: BindingRejection, reque
 @router.get("/me")
 async def me(request: Request):
     claims = _identity(request)
-    return {"user_id": claims["sub"], "is_admin": bool(claims.get("admin")), "instances": _visible_grants(claims["sub"]), "enabled_instances": sorted(_enabled_instance_ids())}
+    result = {"user_id": claims["sub"], "is_admin": bool(claims.get("admin")), "instances": _visible_grants(claims["sub"]), "enabled_instances": sorted(_enabled_instance_ids())}
+    if claims.get("profile"):
+        result["profile"] = {key: claims["profile"].get(key) for key in ("account", "name", "department", "category")}
+    return result
 
 
 class SourceCredentialInput(BaseModel):
@@ -390,10 +425,16 @@ async def unlink_source_credential(source: str, request: Request, response: Resp
     return {"source": source, "status": "not_linked", "removed": removed}
 
 
+def _is_loopback_http(value: str) -> bool:
+    """Plain http is accepted for this computer only, and only with the independent login (a local installation has no certificate)."""
+    parts = urlsplit(value)
+    return independent_identity.enabled() and parts.scheme == "http" and parts.hostname in {"localhost", "127.0.0.1", "::1"}
+
+
 def _scheme_host(value: str, strict: bool = True) -> str:
     """Return `https://host[:port]`; in strict mode the value must be a bare origin."""
     parts = urlsplit(value)
-    if parts.scheme != "https" or not parts.hostname or "@" in parts.netloc:
+    if not parts.hostname or "@" in parts.netloc or not (parts.scheme == "https" or _is_loopback_http(value)):
         return ""
     if strict and (parts.path not in ("", "/") or parts.query or parts.fragment):
         return ""
@@ -411,7 +452,7 @@ def _instance_entry_origin(instance_id: str, browser_origin: str | None) -> str:
     """
     prefix = f"KM_{instance_id.upper()}_PUBLIC_ORIGIN"
     configured = os.getenv(prefix, "").rstrip("/")
-    if not configured.startswith("https://"):
+    if not configured.startswith("https://") and not _is_loopback_http(configured):
         raise HTTPException(status_code=503, detail="target KM origin is not configured")
     allowed = {_scheme_host(configured, strict=False)}
     allowed.update(_scheme_host(alias.strip()) for alias in os.getenv(prefix + "_ALIASES", "").split(",") if alias.strip())
@@ -443,6 +484,7 @@ async def select_instance(payload: InstanceSelection, request: Request, return_t
 
 @router.put("/admin/users/{user_id}/status")
 async def set_status(user_id: str, payload: dict, request: Request):
+    _local_accounts_only()
     admin = _admin(request)
     try:
         user = ControlRegistry.from_environment().set_user_status(admin["sub"], user_id, str(payload.get("status", "")))
@@ -467,6 +509,7 @@ async def list_users(request: Request):
 
 @router.post("/admin/users", status_code=201)
 async def create_user(payload: AdminCreateUser, request: Request):
+    _local_accounts_only()
     admin = _admin(request)
     if "test" not in _enabled_instance_ids():
         raise HTTPException(status_code=503, detail="Test instance is not enabled")
@@ -479,6 +522,7 @@ async def create_user(payload: AdminCreateUser, request: Request):
 
 @router.delete("/admin/users/{user_id}")
 async def delete_user(user_id: str, request: Request):
+    _local_accounts_only()
     admin = _admin(request)
     try:
         user = ControlRegistry.from_environment().delete_user(admin["sub"], user_id)
@@ -489,6 +533,7 @@ async def delete_user(user_id: str, request: Request):
 
 @router.delete("/admin/users/{user_id}/permanent")
 async def permanently_delete_user(user_id: str, request: Request):
+    _local_accounts_only()
     admin = _admin(request)
     try:
         ControlRegistry.from_environment().permanently_delete_user(admin["sub"], user_id)
@@ -499,6 +544,7 @@ async def permanently_delete_user(user_id: str, request: Request):
 
 @router.put("/admin/users/{user_id}/grants/{instance_id}")
 async def grant(user_id: str, instance_id: str, payload: dict, request: Request):
+    _local_accounts_only()
     admin = _admin(request)
     if instance_id not in _enabled_instance_ids():
         raise HTTPException(status_code=422, detail="KM instance is not enabled")
@@ -535,6 +581,7 @@ async def revoke_capability(user_id: str, instance_id: str, capability: str, req
 
 @router.delete("/admin/users/{user_id}/grants/{instance_id}")
 async def revoke_grant(user_id: str, instance_id: str, request: Request):
+    _local_accounts_only()
     admin = _admin(request)
     if instance_id not in _enabled_instance_ids():
         raise HTTPException(status_code=422, detail="KM instance is not enabled")

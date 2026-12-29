@@ -1,0 +1,12 @@
+# 接上 KM 時才加用：讓 KM 的 control-auth 與 web 容器能以 http://km-identity:8000 查詢資格。
+services:
+  identity:
+    networks:
+      internal: {}
+      public: {}
+      km_control:
+        aliases: [km-identity]
+networks:
+  km_control:
+    external: true
+    name: ${KM_CONTROL_NETWORK:?required}

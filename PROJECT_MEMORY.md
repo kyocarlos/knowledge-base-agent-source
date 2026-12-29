@@ -206,3 +206,19 @@ Source commit：`556643b6f04083b3fd2cd1eded295fa26a0cc429`，分支 `feature/equ
 - 備份與還原:`~/.km-control/dup-intake-deploy-20261125/`(api/worker-inspect-before.json、建置內容)、`images.env.before-dup-intake-20261125`。還原:`cp ~/.km-control/csit-mode/images.env.before-dup-intake-20261125 ~/.km-control/csit-mode/images.env && ~/.km-control/csit-mode/csit-mode.sh reapply`(回到 API 9d5805d-callback-409-detail、worker dup-report-20261125)。
 - 範圍:只在 KM DEV,不碰正式 KM、CSIT、Shared Identity;契約、回應、資料表結構都沒改。
 - 對照上一段:「未做」清單中的「收件時日誌警告」現已完成(僅 v2 路徑);回報 CSIT 與資料庫欄位仍未做。
+
+## 2026-12-29：獨立登入服務（尚未部署）
+
+使用者決定：登入做法與 Shared Identity 相同，但要另做一套完全獨立的，不使用、不連線、不影響既有的 CSIT／Shared Identity 系統；提問對象先以公司同事為主。
+- 新增 `km_identity/`（登入頁、帳號管理、逐人開通、臨時密碼、OIDC）與 `deploy/identity/`（自己的資料庫、金鑰與容器）；KM 端為 `src/independent_identity.py`，由 `KM_IDENTITY_MODE=independent` 開啟，未設定時維持原行為。
+- 預設只准「CSIT 內部」進入，因為這版 KM 沒有逐份文件權限。
+- 已驗證：自動測試 20 項，以及在 PostgreSQL 上以 Chrome 走完建帳號、換密碼、開通、登入、撤權、登出、停用。未驗證：容器映像建置、本機 3030 的 Nginx 與實際部署。
+- 接上本機 3030 前要先盤點以固定金鑰呼叫 KM API 的程式，並取得使用者同意。設定見 `deploy/identity/README.md`。
+
+## 2026-12-29：獨立登入已接到使用者電腦的 localhost:3030
+
+使用者選擇直接接到 3030。只限該電腦使用，未改動 KM DEV、正式 KM、CSIT 或 Shared Identity，PR #74 尚未合併。
+- 做法：以原有映像加入 PR 的檔案並另取標籤，設定放在電腦 WSL 的 `~/km-identity-deploy/`（啟動時需要，不可刪除）；備份在 `~/km-backups/pre-identity-20261229/`，兩處都含機密，不進 Git。
+- 切換時發現並修正：`app/core/config.py` 的舊 OIDC 設定共用 `KM_OIDC_ENABLED` 且只接受 HTTPS，使 web 無法啟動，現在獨立登入模式會停用舊流程；Nginx 只在啟動時解析容器位址，web 重建後可能送錯資料區，需動態解析（見 `deploy/identity/README.md`）。
+- 已在 3030 驗證：未登入全部擋下、換密碼、進入群島、WiFi 資料、登出、停用與撤銷立即失效、重跑啟動腳本。未驗證：真正重新開機、閒置超過 15 分鐘、AI 問答的實際回答、還原指令。
+- 之後改 KM 後端程式，需要重建 web 與 control 映像才會在 3030 生效。

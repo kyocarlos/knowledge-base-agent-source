@@ -7,17 +7,27 @@
 <script>
 const status=document.querySelector('#status'),form=document.querySelector('#credentials'),instances=document.querySelector('#instances'),buttons=document.querySelector('#instance-buttons'),adminLink=document.querySelector('#admin-link'),oidcLogin=document.querySelector('#oidc-login');
 async function api(path,opts={}){return fetch('/_control/api/auth'+path,{credentials:'same-origin',headers:{'content-type':'application/json',...(opts.headers||{})},...opts})}
-const allowedReturnPaths=new Set(['/','/upload','/admin','/admin/chunks','/admin/report-reviews','/skills','/chat-v2.html','/wifi8/']);
+const allowedReturnPaths=new Set(['/','/upload','/admin','/admin/chunks','/admin/report-reviews','/skills','/chat-v2.html','/wifi8/','/hub/','/hub/islands.html']);
 let referrerPath=null;
 try{const referrer=new URL(document.referrer);if(referrer.origin===location.origin)referrerPath=referrer.pathname}catch(_){ }
-const requestedReturnPath=new URLSearchParams(location.search).get('next')||referrerPath;
-const returnPath=allowedReturnPaths.has(requestedReturnPath)?requestedReturnPath:'/chat-v2.html';
+// The islands page shares its data code with the card page, which always asks to return to /hub/.
+const requestedReturnPath=referrerPath==='/hub/islands.html'?referrerPath:new URLSearchParams(location.search).get('next')||referrerPath;
+// The independent login leaves this page and comes back without its query, so the target is remembered for this tab.
+let pendingReturn=null;
+try{pendingReturn=sessionStorage.getItem('km.login.return');sessionStorage.removeItem('km.login.return')}catch(_){}
+const returnPath=[requestedReturnPath,pendingReturn].find(path=>allowedReturnPaths.has(path))||'/chat-v2.html';
+let independent=null;
 // /wifi8/#/ai opened without a session: the in-page route arrives here as this page's hash; the WiFi page restores it.
 if(returnPath==='/wifi8/'&&/^#\/[\w-]+/.test(location.hash)){try{sessionStorage.setItem('km.wifi8.returnRoute',location.hash)}catch(_){}}
-function showAccount(account){form.classList.add('hidden');instances.classList.remove('hidden');adminLink.classList.toggle('hidden',!account.is_admin);buttons.replaceChildren(...account.instances.map(item=>{const b=document.createElement('button');b.textContent=item.instance_id.toUpperCase();b.onclick=async()=>{const r=await api('/select-instance?return_to='+encodeURIComponent(returnPath),{method:'POST',body:JSON.stringify({instance_id:item.instance_id})});if(!r.ok){status.textContent='資料區授權失敗。';return}location.assign((await r.json()).redirect_url)};return b}));status.textContent=account.instances.length?'請選擇已核准資料區。':'帳號尚未取得資料區授權。';}
+function showAccount(account){form.classList.add('hidden');instances.classList.remove('hidden');adminLink.classList.toggle('hidden',!account.is_admin);if(independent)adminLink.href=independent.accounts_url;buttons.replaceChildren(...account.instances.map(item=>{const b=document.createElement('button');b.textContent=item.instance_id.toUpperCase();b.onclick=async()=>{const r=await api('/select-instance?return_to='+encodeURIComponent(independent&&returnPath==='/chat-v2.html'?'/hub/islands.html':returnPath),{method:'POST',body:JSON.stringify({instance_id:item.instance_id})});if(!r.ok){status.textContent='資料區授權失敗。';return}location.assign((await r.json()).redirect_url)};return b}));status.textContent=account.instances.length?'請選擇已核准資料區。':'帳號尚未取得資料區授權。';
+if(independent&&account.profile)status.textContent=account.profile.name+'（'+account.profile.department+'）已登入。';
+// Only right after signing in: entering on every visit could loop when the browser refuses the session cookie.
+if(independent&&pendingReturn&&account.instances.length===1)buttons.firstElementChild.click();}
+function useIndependentLogin(option){independent=option;form.remove();document.querySelector('h1').textContent='登入'+option.display_name;document.querySelector('.intro').textContent='會前往獨立的登入頁，使用'+option.display_name+'帳號登入。這裡和 CSIT 系統是分開的帳號。';
+const link=oidcLogin.querySelector('a');link.textContent='前往登入';link.onclick=()=>{try{sessionStorage.setItem('km.login.return',returnPath)}catch(_){}};document.querySelector('#logout').onclick=()=>location.assign('/oidc/logout?shared=true')}
 form.onsubmit=async e=>{e.preventDefault();const r=await api('/login',{method:'POST',body:JSON.stringify(Object.fromEntries(new FormData(form)))});if(!r.ok){status.textContent='帳號、密碼錯誤，或帳號尚待核准。';return}showAccount(await r.json())};
 document.querySelector('#register').onclick=async()=>{const r=await api('/register',{method:'POST',body:JSON.stringify(Object.fromEntries(new FormData(form)))});status.textContent=r.ok?'註冊完成，請等待系統管理員核准。':'註冊失敗；帳號可能已存在。';};
 document.querySelector('#logout').onclick=async()=>{await api('/logout',{method:'POST'});location.reload()};
-fetch('/oidc/availability',{credentials:'same-origin'}).then(r=>r.ok?r.json():{enabled:false}).then(v=>oidcLogin.classList.toggle('hidden',v.enabled!==true)).catch(()=>{});
-api('/me').then(async r=>{if(r.ok){showAccount(await r.json());oidcLogin.classList.add('hidden')}else{form.classList.remove('hidden');status.textContent='請使用 Shared Identity 登入，或使用既有 KM 管理帳號。'}}).catch(()=>{status.textContent='目前無法連線，請重新整理。'});
+const availability=fetch('/oidc/availability',{credentials:'same-origin'}).then(r=>r.ok?r.json():{enabled:false}).then(v=>{if(v.mode==='independent')useIndependentLogin(v);oidcLogin.classList.toggle('hidden',v.enabled!==true)}).catch(()=>{});
+availability.then(()=>api('/me')).then(async r=>{if(r.ok){showAccount(await r.json());oidcLogin.classList.add('hidden')}else{form.classList.remove('hidden');status.textContent=independent?'尚未登入。':'請使用 Shared Identity 登入，或使用既有 KM 管理帳號。'}}).catch(()=>{status.textContent='目前無法連線，請重新整理。'});
 </script></body></html>

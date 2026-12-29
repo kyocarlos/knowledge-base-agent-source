@@ -116,13 +116,13 @@ def verify_oidc_binding_session(token: str) -> dict:
     return claims
 
 
-def issue_entry_session(user_id: str, instance_id: str, role: str, session_epoch: int) -> str:
+def issue_entry_session(user_id: str, instance_id: str, role: str, session_epoch: int, ttl_seconds: int = 15 * 60) -> str:
     if instance_id not in VALID_INSTANCE_IDS or role not in GRANT_ROLES:
         raise ControlAuthorizationError("invalid instance grant")
     return _issue_token(
         {"sub": user_id, "aud": f"km-{instance_id}", "instance_id": instance_id, "role": role, "epoch": session_epoch},
         "KM_ENTRY_SESSION_SIGNING_KEY",
-        15 * 60,
+        ttl_seconds,
     )
 
 
@@ -465,13 +465,63 @@ class ControlRegistry:
             self._audit(connection, "entry_code_consumed", user.user_id, user.user_id, {"instance_id": expected_instance_id})
         return user, grant["role"]
 
-    def validate_entry_claims(self, user_id: str, instance_id: str, role: str, epoch: int) -> None:
+    def project_independent_identity(self, issuer: str, access: object, profile: dict, instances: tuple[str, ...]) -> ControlUser:
+        """Mirror an eligible km_identity account. The mirror carries no password and grants nothing without a fresh status check."""
+        from .independent_identity import user_id_for
+        user_id, now = user_id_for(issuer, access.subject), _now()
+        safe = {**{key: profile.get(key) for key in ("email", "email_verified", "team")}, "account": access.account, "name": access.name,
+                "department": access.department, "category": access.category}
+        encoded = json.dumps(safe, separators=(",", ":"), sort_keys=True)
+        is_admin = access.km_role == "Admin"
+        with self._connection() as connection:
+            connection.execute(self._sql("INSERT INTO km_users (user_id, username, password_hash, status, is_admin, session_epoch, created_at, updated_at) VALUES (?, ?, ?, 'active', ?, 1, ?, ?) ON CONFLICT(user_id) DO NOTHING"),
+                (user_id, "identity:" + user_id, access.marker, is_admin, now, now))
+            lock = " FOR UPDATE" if self.is_postgres else ""
+            row = connection.execute(self._sql("SELECT password_hash FROM km_users WHERE user_id = ?" + lock), (user_id,)).fetchone()
+            # New versions end every session issued under the old ones.
+            connection.execute(self._sql("UPDATE km_users SET password_hash = ?, status = 'active', is_admin = ?, session_epoch = session_epoch + ?, updated_at = ? WHERE user_id = ?"),
+                (access.marker, is_admin, int(row["password_hash"] != access.marker), now, user_id))
+            connection.execute(self._sql("INSERT INTO km_external_identities (identity_id, provider_issuer, subject, user_id, binding_status, profile_json, requested_at, verified_at, approved_at, approved_by, reviewed_by, reviewed_at, reject_reason, updated_at) VALUES (?, ?, ?, ?, 'bound', ?, ?, ?, ?, 'km-identity', 'km-identity', ?, NULL, ?)"
+                " ON CONFLICT(provider_issuer, subject) DO UPDATE SET user_id = excluded.user_id, binding_status = 'bound', profile_json = excluded.profile_json, reject_reason = NULL, updated_at = excluded.updated_at"),
+                (str(uuid.uuid4()), issuer, access.subject, user_id, encoded, now, now, now, now, now))
+            connection.execute(self._sql("UPDATE km_instance_grants SET active = FALSE, updated_at = ? WHERE user_id = ?"), (now, user_id))
+            for instance_id in instances:
+                connection.execute(self._sql("INSERT INTO km_instance_grants (user_id, instance_id, role, active, approved_by, approved_at, updated_at) VALUES (?, ?, ?, TRUE, 'km-identity', ?, ?)"
+                    " ON CONFLICT(user_id, instance_id) DO UPDATE SET role = excluded.role, active = TRUE, approved_by = excluded.approved_by, updated_at = excluded.updated_at"),
+                    (user_id, instance_id, access.instance_role, now, now))
+            self._audit(connection, "independent_identity_projected", user_id, user_id, {"issuer": issuer, "role": access.km_role})
+        user = self.get_user(user_id)
+        assert user is not None
+        return user
+
+    def confirm_independent_identity(self, user_id: str) -> dict:
+        """Ask the identity service about this user now and return the display profile; raise when the session may not continue."""
+        from .independent_identity import IdentityUnavailable, fetch_access
+        with self._connection() as connection:
+            row = connection.execute(self._sql("SELECT u.password_hash, e.provider_issuer, e.subject, e.profile_json FROM km_users u JOIN km_external_identities e ON e.user_id = u.user_id WHERE u.user_id = ? AND e.binding_status = 'bound'"), (user_id,)).fetchone()
+        if not row or row["provider_issuer"] != os.getenv("KM_OIDC_ISSUER", "").strip():
+            raise ControlAuthorizationError("not an independent identity")
+        try:
+            access = fetch_access(row["subject"])
+        except IdentityUnavailable as exc:
+            raise ControlAuthorizationError("identity state cannot be confirmed") from exc
+        if access is None or not hmac.compare_digest(access.marker, row["password_hash"]):
+            raise ControlAuthorizationError("identity access changed; sign in again")
+        return {**json.loads(row["profile_json"]), "name": access.name, "department": access.department, "category": access.category}
+
+    def validate_entry_claims(self, user_id: str, instance_id: str, role: str, epoch: int) -> dict:
         user = self.get_user(user_id)
         if not user or user.status != "active" or user.session_epoch != int(epoch):
             raise ControlAuthorizationError("session revoked")
         grants = {grant["instance_id"]: grant["role"] for grant in self.grants_for(user_id)}
         if grants.get(instance_id) != role:
             raise ControlAuthorizationError("grant revoked or changed")
+        from . import independent_identity
+        if independent_identity.enabled():
+            if instance_id not in independent_identity.instance_ids():
+                raise ControlAuthorizationError("instance is not enabled for this login")
+            return self.confirm_independent_identity(user_id)
+        return {}
 
     def create_oidc_transaction(self) -> tuple[str, str, str]:
         state, verifier, nonce, now = _b64(secrets.token_bytes(32)), _b64(secrets.token_bytes(48)), _b64(secrets.token_bytes(24)), _now()
